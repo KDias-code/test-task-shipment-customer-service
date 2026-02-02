@@ -1,0 +1,106 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: shipments
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d shipments"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.91.0
+    container_name: otel-collector
+    command: ["--config=/etc/otel-collector.yaml"]
+    volumes:
+      - ./config/otel-collector.yaml:/etc/otel-collector.yaml
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    networks:
+      - app-network
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.52
+    container_name: jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+    networks:
+      - app-network
+
+  customer-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.customer
+    container_name: customer-service
+    environment:
+      DATABASE_URL: "postgres://user:password@postgres:5432/shipments?sslmode=disable"
+      GRPC_PORT: "9090"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    networks:
+      - app-network
+
+  shipment-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.shipment
+    container_name: shipment-service
+    environment:
+      DATABASE_URL: "postgres://user:password@postgres:5432/shipments?sslmode=disable"
+      HTTP_PORT: "8080"
+      CUSTOMER_SERVICE_ADDR: "envoy:9090"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      customer-service:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    networks:
+      - app-network
+
+  envoy:
+    image: envoyproxy/envoy:v1.28-latest
+    container_name: envoy
+    volumes:
+      - ./config/envoy.yaml:/etc/envoy/envoy.yaml
+    ports:
+      - "8080:8080"
+    command: ["-c", "/etc/envoy/envoy.yaml"]
+    depends_on:
+      - shipment-service
+      - customer-service
+      - otel-collector
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+
